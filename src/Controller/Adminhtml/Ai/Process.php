@@ -18,18 +18,23 @@ use Magento\Backend\App\Action;
 use Magento\Backend\App\Action\Context;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\App\Action\HttpPostActionInterface;
-use Magento\Framework\App\Action\HttpGetActionInterface;
-use Magento\Framework\App\CsrfAwareActionInterface;
-use Magento\Framework\App\RequestInterface;
-use Magento\Framework\App\Request\InvalidRequestException;
 use Magento\Framework\Controller\Result\Json;
 use Magento\Framework\Controller\Result\JsonFactory;
+use Magento\Framework\Exception\AuthorizationException;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
 
-class Process extends Action implements HttpPostActionInterface, HttpGetActionInterface, CsrfAwareActionInterface
+/**
+ * Generic endpoint that sends the data of a registered handler to the AI provider of the handler's model.
+ *
+ * The request is paid for with the merchant's provider account, so it needs the Hyva_Ai::process ACL resource,
+ * plus the ACL resource registered for the handler in the handlerAclResources argument, if any. Only POST
+ * requests are accepted; like all admin actions, they need a valid form key. The JSON in the data POST field is
+ * limited to maxDataSize bytes (512 KB by default).
+ */
+class Process extends Action implements HttpPostActionInterface
 {
-    public const ADMIN_RESOURCE = 'Magento_Backend::content';
+    public const ADMIN_RESOURCE = 'Hyva_Ai::process';
 
     public function __construct(
         Context $context,
@@ -40,7 +45,9 @@ class Process extends Action implements HttpPostActionInterface, HttpGetActionIn
         private readonly ProviderResolverInterface $providerResolver,
         private readonly ProviderPoolInterface $providerPool,
         private readonly ConcurrencyGuard $concurrencyGuard,
-        private readonly array $handlers = []
+        private readonly array $handlers = [],
+        private readonly array $handlerAclResources = [],
+        private readonly int $maxDataSize = 512 * 1024
     ) {
         parent::__construct($context);
     }
@@ -57,6 +64,7 @@ class Process extends Action implements HttpPostActionInterface, HttpGetActionIn
                 throw new LocalizedException(__('Handler parameter is required.'));
             }
 
+            $this->authorizeHandler($handler);
             $handlerInstance = $this->getHandler($handler);
             $provider = $this->determineProviderFromHandler($handlerInstance);
             $providerInstance = $this->getProvider($provider);
@@ -65,11 +73,7 @@ class Process extends Action implements HttpPostActionInterface, HttpGetActionIn
                 throw new LocalizedException(__('AI provider "%1" is not properly configured.', $provider));
             }
 
-            $requestData = match (true) {
-                $this->getRequest()->isGet() => $this->parseGetRequest(),
-                $this->getRequest()->isPost() => $this->parsePostRequest(),
-                default => throw new LocalizedException(__('Invalid request method.'))
-            };
+            $requestData = $this->getRequestData();
 
             try {
                 $lockName = $this->concurrencyGuard->acquire();
@@ -96,6 +100,12 @@ class Process extends Action implements HttpPostActionInterface, HttpGetActionIn
                 }
             }
 
+        } catch (AuthorizationException $e) {
+            $this->errorHandler->logWarning($e->getMessage());
+            return $result->setHttpResponseCode(403)->setData([
+                'success' => false,
+                'message' => $e->getMessage()
+            ]);
         } catch (ConcurrencyLimitExceededException $e) {
             $this->errorHandler->logError($e);
             return $result->setData([
@@ -144,35 +154,48 @@ class Process extends Action implements HttpPostActionInterface, HttpGetActionIn
         return $this->providerResolver->resolveProviderFromModel($model);
     }
 
-    private function parseGetRequest(): array
+    /**
+     * Check the ACL resource registered for the handler, if any.
+     *
+     * @param string $handlerName
+     * @return void
+     * @throws AuthorizationException
+     */
+    private function authorizeHandler(string $handlerName): void
     {
-        $data = $this->getRequest()->getParam('data');
+        $aclResource = (string) ($this->handlerAclResources[$handlerName] ?? '');
 
-        if (!$data) {
+        if ($aclResource !== '' && !$this->_authorization->isAllowed($aclResource)) {
+            throw new AuthorizationException(__('You are not allowed to use the AI handler "%1".', $handlerName));
+        }
+    }
+
+    /**
+     * Return the decoded JSON data from the POST body.
+     *
+     * @return array
+     * @throws LocalizedException
+     */
+    private function getRequestData(): array
+    {
+        $data = $this->getRequest()->getPost('data');
+
+        if (!is_string($data) || $data === '') {
             throw new LocalizedException(__('Missing data parameter.'));
         }
 
-        return $this->jsonSerializer->unserialize($data);
-    }
-
-    private function parsePostRequest(): array
-    {
-        $data = $this->getRequest()->getParam('data');
-
-        if (!$data) {
-            throw new LocalizedException(__('Missing data parameter.'));
+        if (strlen($data) > $this->maxDataSize) {
+            throw new LocalizedException(
+                __('The AI request data is too large. The maximum size is %1 KB.', round($this->maxDataSize / 1024, 1))
+            );
         }
 
-        return $this->jsonSerializer->unserialize($data);
-    }
+        $requestData = $this->jsonSerializer->unserialize($data);
 
-    public function createCsrfValidationException(RequestInterface $request): ?InvalidRequestException
-    {
-        return null;
-    }
+        if (!is_array($requestData)) {
+            throw new LocalizedException(__('The data parameter has to be a JSON object or array.'));
+        }
 
-    public function validateForCsrf(RequestInterface $request): ?bool
-    {
-        return true;
+        return $requestData;
     }
 }

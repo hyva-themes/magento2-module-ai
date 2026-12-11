@@ -55,7 +55,7 @@ callers. Scoped context is restored after each operation, including failures.
 
 Existing configuration paths and `model_options` JSON are unchanged. Existing `model=worker`
 selections with `underlying_provider` / `underlying_model` continue working. New selections
-can store the actual model ID. No data patch is required. Install the AI packages together;
+can store the actual model ID. No configuration data migration is required. Install the AI packages together;
 the current provider and worker packages use the new base registries even where their Composer constraints still accept older releases. Refresh Magento configuration,
 generated dependency injection code and admin static assets as part of the normal deployment.
 
@@ -80,6 +80,33 @@ Worker connection testing is separate and does not call an AI provider.
   The shared admin endpoint validates registered model IDs, form keys and configuration ACLs.
 - `ProviderOptions` still accepts the original constructor arguments and virtual types;
   optional `capability` and `workerOnly` arguments narrow a feature's picker.
+- Handlers register in `Controller\Adminhtml\Ai\Process.handlers`, keyed by handler name. The
+  admin endpoint `hyva_ai/ai/process` runs the handler named in the `handler` parameter for POST
+  requests with a valid form key. The handler's input is JSON in the `data` POST field (not the
+  query string), at most 512 KB by default; the `maxDataSize` argument changes the limit in bytes.
+  The endpoint requires the **AI Requests** ACL resource (`Hyva_Ai::process`, under Content);
+  without it, Magento answers with its regular access denied page.
+  Register your feature's own ACL resource in `Process.handlerAclResources`, keyed by handler
+  name, so that the endpoint also checks it. If the role lacks it, the endpoint answers with
+  HTTP 403 and a JSON error message:
+
+  ```xml
+  <type name="Hyva\Ai\Controller\Adminhtml\Ai\Process">
+      <arguments>
+          <argument name="handlers" xsi:type="array">
+              <item name="my_feature" xsi:type="object">My\Module\Model\Handler\MyFeatureHandler</item>
+          </argument>
+          <argument name="handlerAclResources" xsi:type="array">
+              <item name="my_feature" xsi:type="string">My_Module::my_feature</item>
+          </argument>
+      </arguments>
+  </type>
+  ```
+
+  Before Magento 2.4.8, existing roles without a rule for a new ACL resource can inherit the
+  permission of its parent resource. If you add a new resource for your handler, add explicit
+  rules for it to existing roles in a data patch, as `Setup\Patch\Data\AddAiAclRulesForExistingRoles`
+  does, or use a resource that already exists.
 
 ## License
 
